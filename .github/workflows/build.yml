@@ -1,5 +1,4 @@
-# .github/workflows/build.yaml
-name: Build and Push Docker Images
+name: Build and Push Docker Image
 
 on:
   pull_request:
