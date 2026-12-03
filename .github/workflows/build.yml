@@ -1,3 +1,4 @@
+# .github/workflows/build.yaml
 name: Build and Push Docker Images
 
 on:
@@ -6,11 +7,14 @@ on:
       - main
     paths:
       - "enfegra/**"
+      - ".github/workflows/build.yaml"
   push:
     branches:
       - main
     paths:
       - "enfegra/**"
+      - ".github/workflows/build.yaml"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,16 +23,30 @@ jobs:
   detect-changed-apps:
     runs-on: ubuntu-26.04
     outputs:
-      apps: ${{ steps.filter.outputs.changes }}
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_changes: ${{ steps.set-matrix.outputs.has_changes }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect changed app folders under enfegra/
-        id: filter
+      - name: Detect changed apps under enfegra/
+        id: set-matrix
         run: |
+          set -euo pipefail
+
+          # Include all enfegra/* directories on manual dispatch or initial commit
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! git rev-parse HEAD~1 >/dev/null 2>&1; then
+            IMAGES=$(find enfegra -mindepth 1 -maxdepth 1 -type d -exec basename {} \; \
+              | sort -u \
+              | jq -R . \
+              | jq -s -c .)
+            echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_REF="origin/${{ github.base_ref }}"
             HEAD_REF="HEAD"
@@ -37,115 +55,144 @@ jobs:
             HEAD_REF="HEAD"
           fi
 
-          CHANGED_APPS=$(git diff --name-only "$BASE_REF" "$HEAD_REF" \
-            | grep '^enfegra/' \
-            | cut -d'/' -f2 \
-            | sort -u \
-            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          CHANGED_IMAGES=()
+          for dir in enfegra/*/; do
+            [ -d "$dir" ] || continue
+            image=$(basename "$dir")
+            if git diff --name-only "$BASE_REF" "$HEAD_REF" -- "$dir" | grep -q .; then
+              CHANGED_IMAGES+=("\"${image}\"")
+            fi
+          done
 
-          echo "Detected apps: $CHANGED_APPS"
-          echo "changes=$CHANGED_APPS" >> "$GITHUB_OUTPUT"
+          if [ ${#CHANGED_IMAGES[@]} -eq 0 ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"image\":[]}" >> "$GITHUB_OUTPUT"
+          else
+            IMAGES=$(IFS=,; echo "[${CHANGED_IMAGES[*]}]")
+            echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
 
-  pr-build-and-test:
-    if: github.event_name == 'pull_request' && fromJson(needs.detect-changed-apps.outputs.apps)[0] != null
+  build-and-release:
     needs: detect-changed-apps
+    if: needs.detect-changed-apps.outputs.has_changes == 'true'
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
-      matrix:
-        app: ${{ fromJson(needs.detect-changed-apps.outputs.apps) }}
+      matrix: ${{ fromJson(needs.detect-changed-apps.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate org.opencontainers.image.version label
+      - name: Extract version from org.opencontainers.image.version
+        id: version
         run: |
-          DOCKERFILE="enfegra/${{ matrix.app }}/Dockerfile"
+          set -euo pipefail
+
+          IMAGE="${{ matrix.image }}"
+          DOCKERFILE="enfegra/${IMAGE}/Dockerfile"
+
+          if [ ! -f "$DOCKERFILE" ]; then
+            echo "::error::${DOCKERFILE} was not found."
+            exit 1
+          fi
+
           RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
             | head -n1 \
             | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
 
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
+          if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
+            VAR_NAME=$(echo "$RAW_VER" | tr -d '${}')
+            ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
+              | head -n1 \
+              | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
+            if [ -n "$ARG_VAL" ]; then
+              RAW_VER="$ARG_VAL"
+            fi
+          fi
+
           if [ -z "$RAW_VER" ]; then
-            echo "HATA: $DOCKERFILE icinde org.opencontainers.image.version tanimli degil veya bos."
+            echo "::error::org.opencontainers.image.version value is missing or empty in ${DOCKERFILE}."
             exit 1
           fi
 
-          echo "Found version label: $RAW_VER"
+          # Normalize into a valid Docker tag (strip leading v and sanitize characters)
+          CLEAN_VER=$(echo "$RAW_VER" \
+            | sed -E 's/^[vV]//' \
+            | tr '_' '.' \
+            | tr -c 'a-zA-Z0-9._-' '-' \
+            | sed -E 's/^-+|-+$//g')
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+          if [ -z "$CLEAN_VER" ]; then
+            echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
+            exit 1
+          fi
 
-      - name: Build PR image (no push)
-        uses: docker/build-push-action@v6
-        with:
-          context: enfegra/${{ matrix.app }}
-          file: enfegra/${{ matrix.app }}/Dockerfile
-          load: true
-          push: false
-          tags: test-${{ matrix.app }}:pr-${{ github.event.pull_request.number }}
-          cache-from: type=gha,scope=${{ matrix.app }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+          # Normalize to semver (x.y.z)
+          DOTS=$(echo "$CLEAN_VER" | tr -cd '.' | wc -c)
+          if [ "$DOTS" -eq 0 ]; then
+            SEMVER="${CLEAN_VER}.0.0"
+          elif [ "$DOTS" -eq 1 ]; then
+            SEMVER="${CLEAN_VER}.0"
+          else
+            SEMVER="$CLEAN_VER"
+          fi
 
-      - name: Smoke test container
-        run: |
-          CONTAINER_ID=$(docker run -d --rm test-${{ matrix.app }}:pr-${{ github.event.pull_request.number }})
-          sleep 3
-          docker ps -f "id=$CONTAINER_ID" --format "{{.Status}}" | grep -qi "up"
-          docker logs "$CONTAINER_ID"
-          docker stop "$CONTAINER_ID"
+          MAJOR=$(echo "$SEMVER" | cut -d. -f1)
+          MINOR=$(echo "$SEMVER" | cut -d. -f1-2)
 
-  release-push:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && fromJson(needs.detect-changed-apps.outputs.apps)[0] != null
-    needs: detect-changed-apps
-    runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: false
-      matrix:
-        app: ${{ fromJson(needs.detect-changed-apps.outputs.apps) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+          echo "raw_version=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "minor=${MINOR}" >> "$GITHUB_OUTPUT"
+          echo "major=${MAJOR}" >> "$GITHUB_OUTPUT"
+          echo "Detected version for ${IMAGE}: raw=${RAW_VER}, semver=${SEMVER}, minor=${MINOR}, major=${MAJOR}"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Prepare tags and metadata
+      - name: Docker metadata
         id: meta
-        run: |
-          DOCKERFILE="enfegra/${{ matrix.app }}/Dockerfile"
-          RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
-            | head -n1 \
-            | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=${{ steps.version.outputs.minor }}
+            type=raw,value=${{ steps.version.outputs.major }}
+            type=raw,value=latest
+            type=sha,prefix=,format=short
 
-          CLEAN_VER=$(echo "$RAW_VER" | tr -c 'a-zA-Z0-9._-' '-' | sed -E 's/^-+|-+$//g')
-          SHA_SHORT="${GITHUB_SHA::7}"
-          APP_LOWER=$(echo '${{ matrix.app }}' | tr '[:upper:]' '[:lower:]')
-          REPO_NAME="${{ secrets.DOCKERHUB_USERNAME }}/${APP_LOWER}"
-
-          TAGS="${REPO_NAME}:latest
-          ${REPO_NAME}:${SHA_SHORT}"
-
-          if [ -n "$CLEAN_VER" ]; then
-            TAGS="${TAGS}
-          ${REPO_NAME}:${CLEAN_VER}"
-          fi
-
-          echo "tags<<EOF" >> "$GITHUB_OUTPUT"
-          echo "$TAGS" >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
-          echo "Detected version tag: ${CLEAN_VER:-none}"
-
-      - name: Build and push to Docker Hub
+      - name: Build and test (PR) or Build and push (main / manual)
         uses: docker/build-push-action@v6
         with:
-          context: enfegra/${{ matrix.app }}
-          file: enfegra/${{ matrix.app }}/Dockerfile
-          push: true
+          context: enfegra/${{ matrix.image }}
+          file: enfegra/${{ matrix.image }}/Dockerfile
+          load: ${{ github.event_name == 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha,scope=${{ matrix.app }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Smoke test container on PR
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+
+          IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
+          CONTAINER_ID=$(docker run -d --rm "$IMAGE_TAG")
+          sleep 3
+          docker ps -f "id=$CONTAINER_ID" --format "{{.Status}}" | grep -qi "up"
+          docker logs "$CONTAINER_ID"
+          docker stop "$CONTAINER_ID"
