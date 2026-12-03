@@ -1,0 +1,165 @@
+name: Security Scan
+
+on:
+  workflow_run:
+    workflows: ["Build and Push Docker Images"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    # Daily at 6 AM UTC - scan for new CVEs
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "Comma-separated list of images under enfegra/ to scan (empty = all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  detect-images:
+    runs-on: ubuntu-26.04
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build target image matrix
+        id: set-matrix
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.images }}" ]; then
+            IMAGES=$(echo "${{ inputs.images }}" \
+              | tr ',' '\n' \
+              | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+              | sed '/^$/d' \
+              | jq -R . \
+              | jq -s -c .)
+            echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          IMAGES=$(find enfegra -mindepth 1 -maxdepth 1 -type d -exec basename {} \; \
+            | sort -u \
+            | jq -R . \
+            | jq -s -c .)
+          echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
+
+  grype-scan:
+    needs: detect-images
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.detect-images.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Extract version from org.opencontainers.image.version
+        id: version
+        run: |
+          set -euo pipefail
+
+          IMAGE="${{ matrix.image }}"
+          DOCKERFILE="enfegra/${IMAGE}/Dockerfile"
+
+          if [ ! -f "$DOCKERFILE" ]; then
+            echo "::error::${DOCKERFILE} was not found."
+            exit 1
+          fi
+
+          RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
+            | head -n1 \
+            | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
+
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
+          if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
+            VAR_NAME=$(echo "$RAW_VER" | tr -d '${}')
+            ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
+              | head -n1 \
+              | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
+            if [ -n "$ARG_VAL" ]; then
+              RAW_VER="$ARG_VAL"
+            fi
+          fi
+
+          if [ -z "$RAW_VER" ]; then
+            echo "::error::org.opencontainers.image.version value is missing or empty in ${DOCKERFILE}."
+            exit 1
+          fi
+
+          CLEAN_VER=$(echo "$RAW_VER" \
+            | sed -E 's/^[vV]//' \
+            | tr '_' '.' \
+            | tr -c 'a-zA-Z0-9._-' '-' \
+            | sed -E 's/^-+|-+$//g')
+
+          DOTS=$(echo "$CLEAN_VER" | tr -cd '.' | wc -c)
+          if [ "$DOTS" -eq 0 ]; then
+            SEMVER="${CLEAN_VER}.0.0"
+          elif [ "$DOTS" -eq 1 ]; then
+            SEMVER="${CLEAN_VER}.0"
+          else
+            SEMVER="$CLEAN_VER"
+          fi
+
+          echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Install Grype
+        run: |
+          set -euo pipefail
+
+          curl -sSfL "https://raw.githubusercontent.com/anchore/grype/dee8de483dfba5b4e0bc0aa8e4ab2ce52137e490/install.sh" \
+            | sh -s -- -b /usr/local/bin v0.110.0
+
+      - name: Run Grype vulnerability scanner
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+          VERSION_TAG: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          IMAGE="${DOCKER_USERNAME}/${{ matrix.image }}:${VERSION_TAG}"
+          FALLBACK_IMAGE="${DOCKER_USERNAME}/${{ matrix.image }}:latest"
+
+          if ! docker pull "${IMAGE}" >/dev/null 2>&1; then
+            echo "Tag ${IMAGE} not found, falling back to ${FALLBACK_IMAGE}..."
+            IMAGE="${FALLBACK_IMAGE}"
+            docker pull "${IMAGE}"
+          fi
+
+          # Authenticate Grype registry client against Docker Hub
+          mkdir -p "${HOME}/.docker"
+          AUTH_B64=$(printf '%s:%s' "${DOCKER_USERNAME}" "${DOCKER_PASSWORD}" | base64 -w 0)
+          cat > "${HOME}/.docker/config.json" <<EOF
+          {
+            "auths": {
+              "https://index.docker.io/v1/": {
+                "auth": "${AUTH_B64}"
+              }
+            }
+          }
+          EOF
+
+          grype "${IMAGE}" --platform linux/amd64 \
+            -o sarif --file grype-results.sarif \
+            --only-fixed
+
+      - name: Upload Grype scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        if: always() && hashFiles('grype-results.sarif') != ''
+        with:
+          sarif_file: "grype-results.sarif"
