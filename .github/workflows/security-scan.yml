@@ -51,7 +51,7 @@ jobs:
             | jq -s -c .)
           echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
 
-  grype-scan:
+  trivy-scan:
     needs: detect-images
     runs-on: ubuntu-26.04
     strategy:
@@ -117,14 +117,14 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Install Grype
+      - name: Install Trivy
         run: |
           set -euo pipefail
 
-          curl -sSfL "https://raw.githubusercontent.com/anchore/grype/dee8de483dfba5b4e0bc0aa8e4ab2ce52137e490/install.sh" \
-            | sh -s -- -b /usr/local/bin v0.122.1
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+            | sh -s -- -b /usr/local/bin
 
-      - name: Run Grype vulnerability scanner
+      - name: Run Trivy vulnerability scanner
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -141,25 +141,14 @@ jobs:
             docker pull "${IMAGE}"
           fi
 
-          # Authenticate Grype registry client against Docker Hub
-          mkdir -p "${HOME}/.docker"
-          AUTH_B64=$(printf '%s:%s' "${DOCKER_USERNAME}" "${DOCKER_PASSWORD}" | base64 -w 0)
-          cat > "${HOME}/.docker/config.json" <<EOF
-          {
-            "auths": {
-              "https://index.docker.io/v1/": {
-                "auth": "${AUTH_B64}"
-              }
-            }
-          }
-          EOF
+          trivy image "${IMAGE}" \
+            --scanners vuln \
+            --ignore-unfixed \
+            --format sarif \
+            --output trivy-results.sarif
 
-          grype "${IMAGE}" --platform linux/amd64 \
-            -o sarif --file grype-results.sarif \
-            --only-fixed
-
-      - name: Upload Grype scan results to GitHub Security tab
+      - name: Upload Trivy scan results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
-        if: always() && hashFiles('grype-results.sarif') != ''
+        if: always() && hashFiles('trivy-results.sarif') != ''
         with:
-          sarif_file: "grype-results.sarif"
+          sarif_file: "trivy-results.sarif"
