@@ -1,4 +1,4 @@
-name: Smoke Test
+name: Smoke Tests
 
 on:
   workflow_run:
@@ -24,9 +24,11 @@ jobs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       has_images: ${{ steps.set-matrix.outputs.has_images }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - id: set-matrix
+      - name: Resolve target images
+        id: set-matrix
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -34,7 +36,12 @@ jobs:
 
           # For workflow_dispatch with specific images
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.images }}" ]; then
-            IMAGES=$(echo "${{ inputs.images }}" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | jq -R . | jq -s -c .)
+            IMAGES=$(echo "${{ inputs.images }}" \
+              | tr ',' '\n' \
+              | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+              | sed '/^$/d' \
+              | jq -R . \
+              | jq -s -c .)
             echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
             echo "has_images=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -42,7 +49,10 @@ jobs:
 
           # For workflow_dispatch without images (test all under enfegra/)
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            IMAGES=$(find enfegra -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -u | jq -R . | jq -s -c .)
+            IMAGES=$(find enfegra -mindepth 1 -maxdepth 1 -type d -exec basename {} \; \
+              | sort -u \
+              | jq -R . \
+              | jq -s -c .)
             echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
             echo "has_images=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -50,7 +60,8 @@ jobs:
 
           # For workflow_run: extract images from successful build-and-release matrix jobs
           RUN_ID="${{ github.event.workflow_run.id }}"
-          JOBS=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs" --jq '.jobs[] | select(.conclusion == "success") | .name')
+          JOBS=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs" \
+            --jq '.jobs[] | select(.conclusion == "success") | .name')
 
           IMAGES=()
           while IFS= read -r job; do
@@ -76,7 +87,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.detect-images.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Extract version from org.opencontainers.image.version
         id: version
@@ -138,9 +150,8 @@ jobs:
         env:
           IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:${{ steps.version.outputs.version }}
           FALLBACK_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:latest
-          NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
-          set -e
+          set -euo pipefail
 
           if ! docker pull "${IMAGE}"; then
             echo "Tag ${IMAGE} not found, falling back to ${FALLBACK_IMAGE}..."
@@ -151,152 +162,13 @@ jobs:
           echo "Testing ${IMAGE}..."
 
           case "${{ matrix.image }}" in
-            redis)
-              docker run -d --name test -p 6379:6379 "${IMAGE}"
-              sleep 3
-              docker exec test redis-cli PING | grep -q PONG
-              ;;
-            redis-sentinel)
-              docker run -d --name redis-master -p 6379:6379 "${NAMESPACE}/redis:latest"
-              sleep 3
-              docker run -d --name test -p 26379:26379 \
-                -e REDIS_MASTER_HOST=redis-master \
-                -e REDIS_SENTINEL_QUORUM=1 \
-                --link redis-master \
-                "${IMAGE}"
-              sleep 5
-              docker exec test redis-cli -p 26379 SENTINEL masters | grep -q mymaster
-              ;;
-            redis-cluster)
-              docker run -d --name test -p 6379:6379 -p 16379:16379 "${IMAGE}"
-              sleep 5
-              docker exec test redis-cli PING
-              docker exec test redis-cli CLUSTER MYID
-              ;;
-            postgresql)
-              docker run -d --name test -p 5432:5432 \
-                -e POSTGRESQL_POSTGRES_PASSWORD=testpass \
-                -e POSTGRESQL_DATABASE=testdb \
-                "${IMAGE}"
-              sleep 10
-              docker exec test pg_isready -U postgres
-              ;;
-            mariadb)
-              docker run -d --name test -p 3306:3306 \
-                -e MARIADB_ROOT_PASSWORD=testpass \
-                -e MARIADB_DATABASE=testdb \
-                "${IMAGE}"
-              sleep 15
-              docker exec test mariadb -u root -ptestpass -e "SELECT 1"
-              ;;
-            mysql)
-              docker run -d --name test -p 3307:3306 \
-                -e MYSQL_ROOT_PASSWORD=testpass \
-                -e MYSQL_DATABASE=testdb \
-                "${IMAGE}"
-              sleep 15
-              docker exec test mysql -u root -ptestpass -e "SELECT 1"
-              ;;
-            mongodb)
-              docker run -d --name test -p 27017:27017 \
-                -e MONGODB_ROOT_PASSWORD=testpass \
-                "${IMAGE}"
-              for i in $(seq 1 12); do
-                docker exec test mongosh --quiet -u root -p testpass --authenticationDatabase admin --eval "db.adminCommand('ping')" 2>/dev/null && break
-                echo "Waiting for MongoDB to initialize... ($i/12)"
-                sleep 5
-              done
-              docker exec test mongosh --quiet -u root -p testpass --authenticationDatabase admin --eval "db.adminCommand('ping')"
-              ;;
             rabbitmq)
               docker run -d --name test -p 5672:5672 -p 15672:15672 "${IMAGE}"
               sleep 15
               docker exec test rabbitmq-diagnostics -q check_running
               ;;
-            kafka)
-              docker run -d --name test -p 9092:9092 "${IMAGE}"
-              sleep 15
-              docker exec test kafka-topics.sh --bootstrap-server localhost:9092 --list
-              ;;
-            zookeeper)
-              docker run -d --name test -p 2181:2181 "${IMAGE}"
-              sleep 10
-              docker exec test bash -c 'echo ruok | nc localhost 2181' | grep -q imok
-              ;;
-            etcd)
-              docker run -d --name test -p 2379:2379 "${IMAGE}"
-              sleep 5
-              docker exec test etcdctl --endpoints=http://127.0.0.1:2379 endpoint health
-              docker exec test etcdctl --endpoints=http://127.0.0.1:2379 put smoketest ok
-              docker exec test etcdctl --endpoints=http://127.0.0.1:2379 get smoketest | grep -q ok
-              ;;
-            cassandra)
-              docker run -d --name test -p 9042:9042 \
-                -e CASSANDRA_MAX_HEAP_SIZE=512M \
-                "${IMAGE}"
-              for i in $(seq 1 60); do
-                docker exec test nodetool status | grep -qE "^UN" && break
-                echo "Waiting for Cassandra to start... ($i/60)"
-                sleep 5
-              done
-              docker exec test nodetool status | grep -qE "^UN"
-              ;;
-            memcached)
-              docker run -d --name test -p 11211:11211 "${IMAGE}"
-              sleep 3
-              echo "stats" | nc -w 2 localhost 11211 | grep -q pid
-              ;;
-            openldap)
-              docker run -d --name test -p 389:389 \
-                -e LDAP_ADMIN_PASSWORD=admin \
-                -e LDAP_ROOT=dc=test,dc=org \
-                "${IMAGE}"
-              sleep 5
-              docker exec test ldapsearch -x -H ldap://localhost -b dc=test,dc=org -D cn=admin,dc=test,dc=org -w admin
-              ;;
-            keycloak)
-              docker run -d --name test -p 8080:8080 -p 9000:9000 \
-                -e KEYCLOAK_ADMIN=admin \
-                -e KEYCLOAK_ADMIN_PASSWORD=admin \
-                "${IMAGE}"
-              sleep 45
-              curl -sf http://localhost:9000/health/ready | grep -q UP
-              ;;
-            kubectl)
-              docker run --name test "${IMAGE}" version --client
-              docker logs test | grep -q "Client Version"
-              ;;
-            redis-exporter)
-              docker run -d --name test -p 9121:9121 "${IMAGE}" --redis.addr=redis://localhost:6379
-              sleep 3
-              curl -sf http://localhost:9121/metrics | grep -q redis_exporter_build_info
-              ;;
-            postgres-exporter)
-              docker run -d --name test -p 9187:9187 \
-                -e DATA_SOURCE_URI="localhost:5432/postgres?sslmode=disable" \
-                -e DATA_SOURCE_USER=postgres \
-                -e DATA_SOURCE_PASS=unused \
-                "${IMAGE}"
-              sleep 3
-              curl -sf http://localhost:9187/metrics | grep -q postgres_exporter_build_info
-              ;;
-            mysqld-exporter)
-              docker run -d --name test -p 9104:9104 "${IMAGE}" --mysqld.address=127.0.0.1:3306 --mysqld.username=root
-              sleep 3
-              curl -sf http://localhost:9104/metrics | grep -q mysqld_exporter_build_info
-              ;;
-            mongodb-exporter)
-              docker run -d --name test -p 9216:9216 -e MONGODB_URI=mongodb://localhost:27017 "${IMAGE}" --mongodb.connect-timeout-ms=1000
-              sleep 3
-              curl -sf --max-time 5 http://localhost:9216/metrics | grep -q mongodb_up
-              ;;
-            memcached-exporter)
-              docker run -d --name test -p 9150:9150 "${IMAGE}" --memcached.address=localhost:11211
-              sleep 3
-              curl -sf http://localhost:9150/metrics | grep -q memcached_exporter_build_info
-              ;;
             *)
-              echo "Unknown image: ${{ matrix.image }}"
+              echo "::error::Unsupported image for smoke test: ${{ matrix.image }}"
               exit 1
               ;;
           esac
@@ -314,4 +186,4 @@ jobs:
       - name: Cleanup
         if: always()
         run: |
-          docker rm -f test redis-master 2>/dev/null || true
+          docker rm -f test 2>/dev/null || true
