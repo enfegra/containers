@@ -74,19 +74,35 @@ jobs:
             exit 1
           fi
 
-          RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
-            | head -n1 \
-            | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
-
-          # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
-          if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
-            ARG_VAL=$(awk -F= -v name="$VAR_NAME" '
-              $1 ~ "^[[:space:]]*ARG[[:space:]]+" name "[[:space:]]*$" {
-                val = $2
-                gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", val)
+          RAW_VER=$(awk '
+            /^[[:space:]]*LABEL[[:space:]]/ { in_label=1 }
+            in_label {
+              if (match($0, /org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?[^"'\''[:space:]\\]+/)) {
+                val = substr($0, RSTART, RLENGTH)
+                sub(/^org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?/, "", val)
                 print val
                 exit
+              }
+              if ($0 !~ /\\[[:space:]]*$/) { in_label=0 }
+            }
+          ' "$DOCKERFILE")
+
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or $VAR
+          if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
+            VAR_NAME="${RAW_VER#\$\{}"
+            VAR_NAME="${VAR_NAME%\}}"
+            VAR_NAME="${VAR_NAME#\$}"
+            ARG_VAL=$(awk -F= -v target="$VAR_NAME" '
+              $1 ~ "^[[:space:]]*ARG[[:space:]]+" {
+                key = $1
+                sub(/^[[:space:]]*ARG[[:space:]]+/, "", key)
+                gsub(/[[:space:]]+$/, "", key)
+                if (key == target) {
+                  val = $2
+                  gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", val)
+                  print val
+                  exit
+                }
               }
             ' "$DOCKERFILE")
             if [ -n "$ARG_VAL" ]; then
@@ -99,11 +115,12 @@ jobs:
             exit 1
           fi
 
-          CLEAN_VER=$(printf '%s' "$RAW_VER" \
-            | sed -E 's/^[vV]//' \
-            | tr '_' '.' \
-            | tr -c 'a-zA-Z0-9._-' '-' \
-            | sed -E 's/^-+|-+$//g')
+          CLEAN_VER=$(printf '%s' "$RAW_VER" | sed -E 's/^[vV]//' | tr '_' '.' | tr -c 'a-zA-Z0-9._-' '-' | sed -E 's/^-+|-+$//g')
+
+          if [ -z "$CLEAN_VER" ]; then
+            echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
+            exit 1
+          fi
 
           DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
           if [ "$DOTS" -eq 0 ]; then

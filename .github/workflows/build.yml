@@ -112,13 +112,20 @@ jobs:
 
           # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or$VAR
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(printf '%s' "$RAW_VER" \vert{} tr -d '${}')
-            ARG_VAL=$(awk -F= -v name="$VAR_NAME" '
-              $1 ~ "^[[:space:]]*ARG[[:space:]]+" name "[[:space:]]*$" {
-                val = $2
-                gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", val)
-                print val
-                exit
+            VAR_NAME="${RAW_VER#\$\{}"
+            VAR_NAME="${VAR_NAME%\}}"
+            VAR_NAME="${VAR_NAME#\$}"
+            ARG_VAL=$(awk -F= -v target="$VAR_NAME" '
+              $1 ~ "^[[:space:]]*ARG[[:space:]]+" {
+                key = $1
+                sub(/^[[:space:]]*ARG[[:space:]]+/, "", key)
+                gsub(/[[:space:]]+$/, "", key)
+                if (key == target) {
+                  val = $2
+                  gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", val)
+                  print val
+                  exit
+                }
               }
             ' "$DOCKERFILE")
             if [ -n "$ARG_VAL" ]; then
@@ -131,19 +138,13 @@ jobs:
             exit 1
           fi
 
-          # Normalize into a valid Docker tag (strip leading v and sanitize characters)
-          CLEAN_VER=$(printf '\%s' "$RAW_VER" \
-            | sed -E 's/^[vV]//' \
-            | tr '_' '.' \
-            | tr -c 'a-zA-Z0-9._-' '-' \
-            | sed -E 's/^-+|-+$//g')
+          CLEAN_VER=$(printf '%s' "$RAW_VER" \vert{} sed -E 's/^[vV]//' \vert{} tr '_' '.' \vert{} tr -c 'a-zA-Z0-9._-' '-' \vert{} sed -E 's/^-+\vert{}-+$//g')
 
           if [ -z "$CLEAN_VER" ]; then
             echo "::error::Version value (${RAW_VER}) in${DOCKERFILE} could not be converted into a valid tag."
             exit 1
           fi
 
-          # Normalize to semver (x.y.z)
           DOTS=$(printf '\%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
           if [ "$DOTS" -eq 0 ]; then
             SEMVER="${CLEAN_VER}.0.0"
@@ -187,4 +188,42 @@ jobs:
             type=raw,value=${{ steps.version.outputs.version }}
             type=raw,value=${{ steps.version.outputs.minor }}
             type=raw,value=${{ steps.version.outputs.major }}
-            type=raw,value
+            type=raw,value=latest
+            type=sha,prefix=,format=short
+
+      - name: Build and test (PR) or Build and push (main / manual)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: enfegra/${{ matrix.image }}
+          file: enfegra/${{ matrix.image }}/Dockerfile
+          load: ${{ github.event_name == 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Sign pushed image digest with Cosign
+        if: github.event_name != 'pull_request'
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+          COSIGN_YES: "true"
+          REPO_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$IMAGE_DIGEST" ]; then
+            echo "::error::Build output digest is empty; cannot sign pushed image."
+            exit 1
+          fi
+
+          if ! command -v cosign >/dev/null 2>&1; then
+            COSIGN_VERSION=$(curl -sSfL https://api.github.com/repos/sigstore/cosign/releases/latest \
+              | jq -r '.tag_name // empty')
+            if [ -z "$COSIGN_VERSION" ]; then
+              echo "::error::Failed to resolve latest cosign version."
+              exit 1
+            fi
+            ARCH=$(uname -m
