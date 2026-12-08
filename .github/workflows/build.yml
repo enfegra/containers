@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   detect-changed-apps:
@@ -109,9 +110,9 @@ jobs:
             }
           ' "$DOCKERFILE")
 
-          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or $VAR
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or$VAR
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
+            VAR_NAME=$(printf '%s' "$RAW_VER" \vert{} tr -d '${}')
             ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
               | head -n1 \
               | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
@@ -121,131 +122,4 @@ jobs:
           fi
 
           if [ -z "$RAW_VER" ]; then
-            echo "::error::org.opencontainers.image.version value is missing or empty in ${DOCKERFILE}."
-            exit 1
-          fi
-
-          # Normalize into a valid Docker tag (strip leading v and sanitize characters)
-          CLEAN_VER=$(printf '%s' "$RAW_VER" \
-            | sed -E 's/^[vV]//' \
-            | tr '_' '.' \
-            | tr -c 'a-zA-Z0-9._-' '-' \
-            | sed -E 's/^-+|-+$//g')
-
-          if [ -z "$CLEAN_VER" ]; then
-            echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
-            exit 1
-          fi
-
-          # Normalize to semver (x.y.z)
-          DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
-          if [ "$DOTS" -eq 0 ]; then
-            SEMVER="${CLEAN_VER}.0.0"
-          elif [ "$DOTS" -eq 1 ]; then
-            SEMVER="${CLEAN_VER}.0"
-          else
-            SEMVER="$CLEAN_VER"
-          fi
-
-          MAJOR=$(printf '%s' "$SEMVER" | cut -d. -f1)
-          MINOR=$(printf '%s' "$SEMVER" | cut -d. -f1-2)
-
-          {
-            echo "raw_version=${RAW_VER}"
-            echo "version=${SEMVER}"
-            echo "minor=${MINOR}"
-            echo "major=${MAJOR}"
-          } >> "$GITHUB_OUTPUT"
-
-          echo "Detected version for ${IMAGE}: raw=${RAW_VER}, semver=${SEMVER}, minor=${MINOR}, major=${MAJOR}"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
-          flavor: |
-            latest=false
-          tags: |
-            type=raw,value=${{ steps.version.outputs.version }}
-            type=raw,value=${{ steps.version.outputs.minor }}
-            type=raw,value=${{ steps.version.outputs.major }}
-            type=raw,value=latest
-            type=sha,prefix=,format=short
-
-      - name: Build and test (PR) or Build and push (main / manual)
-        uses: docker/build-push-action@v6
-        with:
-          context: enfegra/${{ matrix.image }}
-          file: enfegra/${{ matrix.image }}/Dockerfile
-          load: ${{ github.event_name == 'pull_request' }}
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
-
-      - name: Check README presence for Docker Hub description
-        id: readme
-        if: github.event_name != 'pull_request'
-        run: |
-          set -euo pipefail
-
-          README_PATH="enfegra/${{ matrix.image }}/README.md"
-          if [ -f "$README_PATH" ]; then
-            echo "has_readme=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::${README_PATH} not found; skipping Docker Hub description update."
-            echo "has_readme=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Update Docker Hub description from README
-        if: github.event_name != 'pull_request' && steps.readme.outputs.has_readme == 'true'
-        env:
-          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          README_PATH="enfegra/${{ matrix.image }}/README.md"
-          PAYLOAD=$(jq -n --rawfile desc "$README_PATH" '{full_description: $desc}')
-
-          JWT_TOKEN=$(curl -sSf -X POST "https://hub.docker.com/v2/users/login" \
-            -H "Content-Type: application/json" \
-            -d "$(jq -n --arg u "$DOCKER_USERNAME" --arg p "$DOCKER_PASSWORD" '{username: $u, password: $p}')" \
-            | jq -r '.token // .access_token // empty')
-
-          if [ -z "$JWT_TOKEN" ]; then
-            echo "::error::Failed to obtain Docker Hub API token."
-            exit 1
-          fi
-
-          curl -sSf -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/" \
-            -H "Authorization: Bearer ${JWT_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD" >/dev/null
-
-          echo "Updated Docker Hub description for ${DOCKER_USERNAME}/${{ matrix.image }} from ${README_PATH}"
-
-      - name: Smoke test container on PR
-        if: github.event_name == 'pull_request'
-        run: |
-          set -euo pipefail
-
-          IMAGE_TAG=$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)
-          CONTAINER_ID=$(docker run -d --rm "$IMAGE_TAG")
-          sleep 3
-          docker ps -f "id=$CONTAINER_ID" --format "{{.Status}}" | grep -qi "up"
-          docker logs "$CONTAINER_ID"
-          docker stop "$CONTAINER_ID"
+            echo "::error::org.opencontainers.image.version value is missing or

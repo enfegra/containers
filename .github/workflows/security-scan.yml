@@ -125,6 +125,7 @@ jobs:
             | sh -s -- -b /usr/local/bin
 
       - name: Run Trivy vulnerability scanner
+        id: scan
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -141,6 +142,12 @@ jobs:
             docker pull "${IMAGE}"
           fi
 
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}" 2>/dev/null || true)
+          if [ -z "$DIGEST" ]; then
+            DIGEST="$IMAGE"
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
           trivy image "${IMAGE}" \
             --scanners vuln \
             --ignore-unfixed \
@@ -152,3 +159,44 @@ jobs:
         if: always() && hashFiles('trivy-results.sarif') != ''
         with:
           sarif_file: "trivy-results.sarif"
+
+      - name: Verify image signature with Cosign
+        if: always()
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+          IMAGE_REF: ${{ steps.scan.outputs.digest }}
+          REPO_IDENTITY_REGEX: "^https://github.com/${{ github.repository }}/"
+        run: |
+          set -euo pipefail
+
+          if [ -z "$IMAGE_REF" ]; then
+            echo "::warning::No image reference available to verify."
+            exit 0
+          fi
+
+          if ! command -v cosign >/dev/null 2>&1; then
+            COSIGN_VERSION=$(curl -sSfL https://api.github.com/repos/sigstore/cosign/releases/latest \
+              | jq -r '.tag_name // empty')
+            if [ -z "$COSIGN_VERSION" ]; then
+              echo "::error::Failed to resolve latest cosign version."
+              exit 1
+            fi
+            ARCH=$(uname -m)
+            case "$ARCH" in
+              x86_64) COSIGN_ARCH="amd64" ;;
+              aarch64|arm64) COSIGN_ARCH="arm64" ;;
+              *)
+                echo "::error::Unsupported architecture for cosign: ${ARCH}"
+                exit 1
+                ;;
+            esac
+            curl -sSfL "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-${COSIGN_ARCH}" \
+              -o /usr/local/bin/cosign
+            chmod +x /usr/local/bin/cosign
+          fi
+
+          cosign verify \
+            --certificate-identity-regexp "$REPO_IDENTITY_REGEX" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$IMAGE_REF" >/dev/null
+          echo "Verified Cosign signature for ${IMAGE_REF}"
