@@ -212,12 +212,31 @@ jobs:
 
       - name: Update Docker Hub description from README
         if: github.event_name != 'pull_request' && steps.readme.outputs.has_readme == 'true'
-        uses: peter-evans/dockerhub-description@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
-          readme-path: enfegra/${{ matrix.image }}/README.md
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          README_PATH="enfegra/${{ matrix.image }}/README.md"
+          PAYLOAD=$(jq -n --rawfile desc "$README_PATH" '{full_description: $desc}')
+
+          JWT_TOKEN=$(curl -sSf -X POST "https://hub.docker.com/v2/users/login" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg u "$DOCKER_USERNAME" --arg p "$DOCKER_PASSWORD" '{username: $u, password: $p}')" \
+            | jq -r '.token // .access_token // empty')
+
+          if [ -z "$JWT_TOKEN" ]; then
+            echo "::error::Failed to obtain Docker Hub API token."
+            exit 1
+          fi
+
+          curl -sSf -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/" \
+            -H "Authorization: Bearer ${JWT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" >/dev/null
+
+          echo "Updated Docker Hub description for ${DOCKER_USERNAME}/${{ matrix.image }} from ${README_PATH}"
 
       - name: Smoke test container on PR
         if: github.event_name == 'pull_request'
