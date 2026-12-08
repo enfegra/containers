@@ -74,37 +74,16 @@ jobs:
             exit 1
           fi
 
-          RAW_VER=$(awk '
-            /^[[:space:]]*LABEL[[:space:]]/ { in_label=1 }
-            in_label {
-              if (match($0, /org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?[^"'\''[:space:]\\]+/)) {
-                val = substr($0, RSTART, RLENGTH)
-                sub(/^org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?/, "", val)
-                print val
-                exit
-              }
-              if ($0 !~ /\\[[:space:]]*$/) { in_label=0 }
-            }
-          ' "$DOCKERFILE")
+          RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
+            | head -n1 \
+            | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
 
-          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or $VAR
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME="${RAW_VER#\$\{}"
-            VAR_NAME="${VAR_NAME%\}}"
-            VAR_NAME="${VAR_NAME#\$}"
-            ARG_VAL=$(awk -F= -v target="$VAR_NAME" '
-              $1 ~ "^[[:space:]]*ARG[[:space:]]+" {
-                key = $1
-                sub(/^[[:space:]]*ARG[[:space:]]+/, "", key)
-                gsub(/[[:space:]]+$/, "", key)
-                if (key == target) {
-                  val = $2
-                  gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", val)
-                  print val
-                  exit
-                }
-              }
-            ' "$DOCKERFILE")
+            VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
+            ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
+              | head -n1 \
+              | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
             if [ -n "$ARG_VAL" ]; then
               RAW_VER="$ARG_VAL"
             fi
@@ -115,29 +94,19 @@ jobs:
             exit 1
           fi
 
-          SEMVER=$(awk -v raw="$RAW_VER" '
-            BEGIN {
-              s = raw
-              sub(/^[vV]/, "", s)
-              gsub(/_/, ".", s)
-              gsub(/[^a-zA-Z0-9._-]/, "-", s)
-              gsub(/^-+|-+$/, "", s)
-              if (s == "") {
-                exit 1
-              }
-              n = split(s, parts, ".")
-              if (n == 1) {
-                s = s ".0.0"
-              } else if (n == 2) {
-                s = s ".0"
-              }
-              print s
-            }
-          ' || true)
+          CLEAN_VER=$(printf '%s' "$RAW_VER" \
+            | sed -E 's/^[vV]//' \
+            | tr '_' '.' \
+            | tr -c 'a-zA-Z0-9._-' '-' \
+            | sed -E 's/^-+|-+$//g')
 
-          if [ -z "$SEMVER" ]; then
-            echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
-            exit 1
+          DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
+          if [ "$DOTS" -eq 0 ]; then
+            SEMVER="${CLEAN_VER}.0.0"
+          elif [ "$DOTS" -eq 1 ]; then
+            SEMVER="${CLEAN_VER}.0"
+          else
+            SEMVER="$CLEAN_VER"
           fi
 
           echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
