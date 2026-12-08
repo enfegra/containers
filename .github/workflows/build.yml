@@ -196,6 +196,29 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
+      - name: Check README presence for Docker Hub description
+        id: readme
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+
+          README_PATH="enfegra/${{ matrix.image }}/README.md"
+          if [ -f "$README_PATH" ]; then
+            echo "has_readme=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${README_PATH} not found; skipping Docker Hub description update."
+            echo "has_readme=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Update Docker Hub description from README
+        if: github.event_name != 'pull_request' && steps.readme.outputs.has_readme == 'true'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
+          readme-path: enfegra/${{ matrix.image }}/README.md
+
       - name: Smoke test container on PR
         if: github.event_name == 'pull_request'
         run: |
