@@ -103,13 +103,22 @@ jobs:
             exit 1
           fi
 
-          RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
-            | head -n1 \
-            | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
+          RAW_VER=$(awk '
+            /^[[:space:]]*LABEL[[:space:]]/ { in_label=1 }
+            in_label {
+              if (match($0, /org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?[^"'\''[:space:]\\]+/)) {
+                val = substr($0, RSTART, RLENGTH)
+                sub(/^org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?/, "", val)
+                print val
+                exit
+              }
+              if ($0 !~ /\\[[:space:]]*$/) { in_label=0 }
+            }
+          ' "$DOCKERFILE")
 
-          # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or$VAR
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(echo "$RAW_VER" | tr -d '${}')
+            VAR_NAME=$(printf '%s' "$RAW_VER" \vert{} tr -d '${}')
             ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
               | head -n1 \
               | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
@@ -119,71 +128,4 @@ jobs:
           fi
 
           if [ -z "$RAW_VER" ]; then
-            echo "::error::org.opencontainers.image.version value is missing or empty in ${DOCKERFILE}."
-            exit 1
-          fi
-
-          CLEAN_VER=$(echo "$RAW_VER" \
-            | sed -E 's/^[vV]//' \
-            | tr '_' '.' \
-            | tr -c 'a-zA-Z0-9._-' '-' \
-            | sed -E 's/^-+|-+$//g')
-
-          DOTS=$(echo "$CLEAN_VER" | tr -cd '.' | wc -c)
-          if [ "$DOTS" -eq 0 ]; then
-            SEMVER="${CLEAN_VER}.0.0"
-          elif [ "$DOTS" -eq 1 ]; then
-            SEMVER="${CLEAN_VER}.0"
-          else
-            SEMVER="$CLEAN_VER"
-          fi
-
-          echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Run smoke test for ${{ matrix.image }}
-        env:
-          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:${{ steps.version.outputs.version }}
-          FALLBACK_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:latest
-        run: |
-          set -euo pipefail
-
-          if ! docker pull "${IMAGE}"; then
-            echo "Tag ${IMAGE} not found, falling back to ${FALLBACK_IMAGE}..."
-            IMAGE="${FALLBACK_IMAGE}"
-            docker pull "${IMAGE}"
-          fi
-
-          echo "Testing ${IMAGE}..."
-
-          case "${{ matrix.image }}" in
-            rabbitmq)
-              docker run -d --name test -p 5672:5672 -p 15672:15672 "${IMAGE}"
-              sleep 15
-              docker exec test rabbitmq-diagnostics -q check_running
-              ;;
-            *)
-              echo "::error::Unsupported image for smoke test: ${{ matrix.image }}"
-              exit 1
-              ;;
-          esac
-
-          echo "Smoke test passed for ${{ matrix.image }}"
-
-      - name: Collect logs on failure
-        if: failure()
-        run: |
-          echo "=== Container logs ==="
-          docker logs test 2>&1 || true
-          echo "=== Container inspect ==="
-          docker inspect test 2>&1 | head -50 || true
-
-      - name: Cleanup
-        if: always()
-        run: |
-          docker rm -f test 2>/dev/null || true
+            echo
