@@ -17,7 +17,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   detect-changed-apps:
@@ -35,7 +34,6 @@ jobs:
         id: set-matrix
         run: |
           set -euo pipefail
-
           # Include all enfegra/* directories on manual dispatch or initial commit
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! git rev-parse HEAD~1 >/dev/null 2>&1; then
             IMAGES=$(find enfegra -mindepth 1 -maxdepth 1 -type d -exec basename {} \; \
@@ -46,7 +44,6 @@ jobs:
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_REF="origin/${{ github.base_ref }}"
             HEAD_REF="HEAD"
@@ -54,7 +51,6 @@ jobs:
             BASE_REF="HEAD~1"
             HEAD_REF="HEAD"
           fi
-
           CHANGED_IMAGES=()
           for dir in enfegra/*/; do
             [ -d "$dir" ] || continue
@@ -63,7 +59,6 @@ jobs:
               CHANGED_IMAGES+=("\"${image}\"")
             fi
           done
-
           if [ ${#CHANGED_IMAGES[@]} -eq 0 ]; then
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
             echo "matrix={\"image\":[]}" >> "$GITHUB_OUTPUT"
@@ -72,7 +67,6 @@ jobs:
             echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
           fi
-
   build-and-release:
     needs: detect-changed-apps
     if: needs.detect-changed-apps.outputs.has_changes == 'true'
@@ -88,15 +82,12 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-
           IMAGE="${{ matrix.image }}"
           DOCKERFILE="enfegra/${IMAGE}/Dockerfile"
-
           if [ ! -f "$DOCKERFILE" ]; then
             echo "::error::${DOCKERFILE} was not found."
             exit 1
           fi
-
           RAW_VER=$(awk '
             /^[[:space:]]*LABEL[[:space:]]/ { in_label=1 }
             in_label {
@@ -109,10 +100,9 @@ jobs:
               if ($0 !~ /\\[[:space:]]*$/) { in_label=0 }
             }
           ' "$DOCKERFILE")
-
-          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or$VAR
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or $VAR
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(printf '%s' "$RAW_VER" \vert{} tr -d '${}')
+            VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
             ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
               | head -n1 \
               | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
@@ -120,26 +110,22 @@ jobs:
               RAW_VER="$ARG_VAL"
             fi
           fi
-
           if [ -z "$RAW_VER" ]; then
             echo "::error::org.opencontainers.image.version value is missing or empty in ${DOCKERFILE}."
             exit 1
           fi
-
           # Normalize into a valid Docker tag (strip leading v and sanitize characters)
-          CLEAN_VER=$(printf '\%s' "$RAW_VER" \
+          CLEAN_VER=$(printf '%s' "$RAW_VER" \
             | sed -E 's/^[vV]//' \
             | tr '_' '.' \
             | tr -c 'a-zA-Z0-9._-' '-' \
             | sed -E 's/^-+|-+$//g')
-
           if [ -z "$CLEAN_VER" ]; then
-            echo "::error::Version value (${RAW_VER}) in${DOCKERFILE} could not be converted into a valid tag."
+            echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
             exit 1
           fi
-
           # Normalize to semver (x.y.z)
-          DOTS=$(printf '\%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
+          DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
           if [ "$DOTS" -eq 0 ]; then
             SEMVER="${CLEAN_VER}.0.0"
           elif [ "$DOTS" -eq 1 ]; then
@@ -147,19 +133,15 @@ jobs:
           else
             SEMVER="$CLEAN_VER"
           fi
-
-          MAJOR=$(printf '\%s' "$SEMVER" | cut -d. -f1)
-          MINOR=$(printf '\%s' "$SEMVER" | cut -d. -f1-2)
-
+          MAJOR=$(printf '%s' "$SEMVER" | cut -d. -f1)
+          MINOR=$(printf '%s' "$SEMVER" | cut -d. -f1-2)
           {
             echo "raw_version=${RAW_VER}"
             echo "version=${SEMVER}"
             echo "minor=${MINOR}"
             echo "major=${MAJOR}"
           } >> "$GITHUB_OUTPUT"
-
           echo "Detected version for ${IMAGE}: raw=${RAW_VER}, semver=${SEMVER}, minor=${MINOR}, major=${MAJOR}"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -184,9 +166,7 @@ jobs:
             type=raw,value=${{ steps.version.outputs.major }}
             type=raw,value=latest
             type=sha,prefix=,format=short
-
       - name: Build and test (PR) or Build and push (main / manual)
-        id: build
         uses: docker/build-push-action@v6
         with:
           context: enfegra/${{ matrix.image }}
@@ -198,51 +178,11 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
-      - name: Sign pushed image digest with Cosign
-        if: github.event_name != 'pull_request'
-        env:
-          COSIGN_EXPERIMENTAL: "1"
-          COSIGN_YES: "true"
-          REPO_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "$IMAGE_DIGEST" ]; then
-            echo "::error::Build output digest is empty; cannot sign pushed image."
-            exit 1
-          fi
-
-          if ! command -v cosign >/dev/null 2>&1; then
-            COSIGN_VERSION=$(curl -sSfL https://api.github.com/repos/sigstore/cosign/releases/latest \
-              | jq -r '.tag_name // empty')
-            if [ -z "$COSIGN_VERSION" ]; then
-              echo "::error::Failed to resolve latest cosign version."
-              exit 1
-            fi
-            ARCH=$(uname -m)
-            case "$ARCH" in
-              x86_64) COSIGN_ARCH="amd64" ;;
-              aarch64|arm64) COSIGN_ARCH="arm64" ;;
-              *)
-                echo "::error::Unsupported architecture for cosign: ${ARCH}"
-                exit 1
-                ;;
-            esac
-            curl -sSfL "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-${COSIGN_ARCH}" \
-              -o /usr/local/bin/cosign
-            chmod +x /usr/local/bin/cosign
-          fi
-
-          cosign sign --yes "${REPO_IMAGE}@${IMAGE_DIGEST}"
-          echo "Signed pushed image: ${REPO_IMAGE}@${IMAGE_DIGEST}"
-
       - name: Check README presence for Docker Hub description
         id: readme
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-
           README_PATH="enfegra/${{ matrix.image }}/README.md"
           if [ -f "$README_PATH" ]; then
             echo "has_readme=true" >> "$GITHUB_OUTPUT"
@@ -250,7 +190,6 @@ jobs:
             echo "::notice::${README_PATH} not found; skipping Docker Hub description update."
             echo "has_readme=false" >> "$GITHUB_OUTPUT"
           fi
-
       - name: Update Docker Hub description from README
         if: github.event_name != 'pull_request' && steps.readme.outputs.has_readme == 'true'
         env:
@@ -258,18 +197,28 @@ jobs:
           DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-
           README_PATH="enfegra/${{ matrix.image }}/README.md"
           PAYLOAD=$(jq -n --rawfile desc "$README_PATH" '{full_description: $desc}')
-
           JWT_TOKEN=$(curl -sSf -X POST "https://hub.docker.com/v2/users/login" \
             -H "Content-Type: application/json" \
-            -d "$(jq -n --arg u "$DOCKER_USERNAME" --arg p "$DOCKER_PASSWORD" '{username: $u, password:$p}')" \
+            -d "$(jq -n --arg u "$DOCKER_USERNAME" --arg p "$DOCKER_PASSWORD" '{username: $u, password: $p}')" \
             | jq -r '.token // .access_token // empty')
-
           if [ -z "$JWT_TOKEN" ]; then
             echo "::error::Failed to obtain Docker Hub API token."
             exit 1
           fi
-
-          curl -sSf -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/"
+          curl -sSf -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/" \
+            -H "Authorization: Bearer ${JWT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" >/dev/null
+          echo "Updated Docker Hub description for ${DOCKER_USERNAME}/${{ matrix.image }} from ${README_PATH}"
+      - name: Smoke test container on PR
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          IMAGE_TAG=$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)
+          CONTAINER_ID=$(docker run -d --rm "$IMAGE_TAG")
+          sleep 3
+          docker ps -f "id=$CONTAINER_ID" --format "{{.Status}}" | grep -qi "up"
+          docker logs "$CONTAINER_ID"
+          docker stop "$CONTAINER_ID"
