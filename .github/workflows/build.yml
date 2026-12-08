@@ -35,6 +35,7 @@ jobs:
         id: set-matrix
         run: |
           set -euo pipefail
+
           # Include all enfegra/* directories on manual dispatch or initial commit
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! git rev-parse HEAD~1 >/dev/null 2>&1; then
             IMAGES=$(find enfegra -mindepth 1 -maxdepth 1 -type d -exec basename {} \; \
@@ -45,6 +46,7 @@ jobs:
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             BASE_REF="origin/${{ github.base_ref }}"
             HEAD_REF="HEAD"
@@ -52,6 +54,7 @@ jobs:
             BASE_REF="HEAD~1"
             HEAD_REF="HEAD"
           fi
+
           CHANGED_IMAGES=()
           for dir in enfegra/*/; do
             [ -d "$dir" ] || continue
@@ -60,6 +63,7 @@ jobs:
               CHANGED_IMAGES+=("\"${image}\"")
             fi
           done
+
           if [ ${#CHANGED_IMAGES[@]} -eq 0 ]; then
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
             echo "matrix={\"image\":[]}" >> "$GITHUB_OUTPUT"
@@ -84,12 +88,15 @@ jobs:
         id: version
         run: |
           set -euo pipefail
+
           IMAGE="${{ matrix.image }}"
           DOCKERFILE="enfegra/${IMAGE}/Dockerfile"
+
           if [ ! -f "$DOCKERFILE" ]; then
             echo "::error::${DOCKERFILE} was not found."
             exit 1
           fi
+
           RAW_VER=$(awk '
             /^[[:space:]]*LABEL[[:space:]]/ { in_label=1 }
             in_label {
@@ -102,6 +109,7 @@ jobs:
               if ($0 !~ /\\[[:space:]]*$/) { in_label=0 }
             }
           ' "$DOCKERFILE")
+
           # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or $VAR
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
             VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
@@ -112,20 +120,24 @@ jobs:
               RAW_VER="$ARG_VAL"
             fi
           fi
+
           if [ -z "$RAW_VER" ]; then
             echo "::error::org.opencontainers.image.version value is missing or empty in ${DOCKERFILE}."
             exit 1
           fi
+
           # Normalize into a valid Docker tag (strip leading v and sanitize characters)
           CLEAN_VER=$(printf '%s' "$RAW_VER" \
             | sed -E 's/^[vV]//' \
             | tr '_' '.' \
             | tr -c 'a-zA-Z0-9._-' '-' \
             | sed -E 's/^-+|-+$//g')
+
           if [ -z "$CLEAN_VER" ]; then
             echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
             exit 1
           fi
+
           # Normalize to semver (x.y.z)
           DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
           if [ "$DOTS" -eq 0 ]; then
@@ -135,14 +147,17 @@ jobs:
           else
             SEMVER="$CLEAN_VER"
           fi
+
           MAJOR=$(printf '%s' "$SEMVER" | cut -d. -f1)
           MINOR=$(printf '%s' "$SEMVER" | cut -d. -f1-2)
+
           {
             echo "raw_version=${RAW_VER}"
             echo "version=${SEMVER}"
             echo "minor=${MINOR}"
             echo "major=${MAJOR}"
           } >> "$GITHUB_OUTPUT"
+
           echo "Detected version for ${IMAGE}: raw=${RAW_VER}, semver=${SEMVER}, minor=${MINOR}, major=${MAJOR}"
 
       - name: Set up Docker Buildx
@@ -176,6 +191,7 @@ jobs:
         with:
           context: enfegra/${{ matrix.image }}
           file: enfegra/${{ matrix.image }}/Dockerfile
+          platforms: ${{ github.event_name != 'pull_request' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           load: ${{ github.event_name == 'pull_request' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -227,6 +243,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
+
           README_PATH="enfegra/${{ matrix.image }}/README.md"
           if [ -f "$README_PATH" ]; then
             echo "has_readme=true" >> "$GITHUB_OUTPUT"
@@ -242,26 +259,41 @@ jobs:
           DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
+
           README_PATH="enfegra/${{ matrix.image }}/README.md"
           PAYLOAD=$(jq -n --rawfile desc "$README_PATH" '{full_description: $desc}')
+
           JWT_TOKEN=$(curl -sSf -X POST "https://hub.docker.com/v2/users/login" \
             -H "Content-Type: application/json" \
             -d "$(jq -n --arg u "$DOCKER_USERNAME" --arg p "$DOCKER_PASSWORD" '{username: $u, password: $p}')" \
             | jq -r '.token // .access_token // empty')
+
           if [ -z "$JWT_TOKEN" ]; then
             echo "::error::Failed to obtain Docker Hub API token."
             exit 1
           fi
-          curl -sSf -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/" \
+
+          RESPONSE_FILE=$(mktemp)
+          HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w "%{http_code}" \
+            -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/" \
             -H "Authorization: Bearer ${JWT_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d "$PAYLOAD" >/dev/null
+            -d "$PAYLOAD")
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Docker Hub PATCH failed with HTTP ${HTTP_CODE}: $(cat "$RESPONSE_FILE")"
+            rm -f "$RESPONSE_FILE"
+            exit 1
+          fi
+
+          rm -f "$RESPONSE_FILE"
           echo "Updated Docker Hub description for ${DOCKER_USERNAME}/${{ matrix.image }} from ${README_PATH}"
 
       - name: Smoke test container on PR
         if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
+
           IMAGE_TAG=$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)
           CONTAINER_ID=$(docker run -d --rm "$IMAGE_TAG")
           sleep 3
