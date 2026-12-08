@@ -33,7 +33,6 @@ jobs:
         id: set-matrix
         run: |
           set -euo pipefail
-
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.images }}" ]; then
             IMAGES=$(echo "${{ inputs.images }}" \
               | tr ',' '\n' \
@@ -44,14 +43,13 @@ jobs:
             echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
           IMAGES=$(find enfegra -mindepth 1 -maxdepth 1 -type d -exec basename {} \; \
             | sort -u \
             | jq -R . \
             | jq -s -c .)
           echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
 
-  trivy-scan:
+  grype-scan:
     needs: detect-images
     runs-on: ubuntu-26.04
     strategy:
@@ -65,22 +63,18 @@ jobs:
         id: version
         run: |
           set -euo pipefail
-
           IMAGE="${{ matrix.image }}"
           DOCKERFILE="enfegra/${IMAGE}/Dockerfile"
-
           if [ ! -f "$DOCKERFILE" ]; then
             echo "::error::${DOCKERFILE} was not found."
             exit 1
           fi
-
           RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
             | head -n1 \
             | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
-
           # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
+            VAR_NAME=$(echo "$RAW_VER" | tr -d '${}')
             ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
               | head -n1 \
               | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
@@ -88,19 +82,16 @@ jobs:
               RAW_VER="$ARG_VAL"
             fi
           fi
-
           if [ -z "$RAW_VER" ]; then
             echo "::error::org.opencontainers.image.version value is missing or empty in ${DOCKERFILE}."
             exit 1
           fi
-
-          CLEAN_VER=$(printf '%s' "$RAW_VER" \
+          CLEAN_VER=$(echo "$RAW_VER" \
             | sed -E 's/^[vV]//' \
             | tr '_' '.' \
             | tr -c 'a-zA-Z0-9._-' '-' \
             | sed -E 's/^-+|-+$//g')
-
-          DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
+          DOTS=$(echo "$CLEAN_VER" | tr -cd '.' | wc -c)
           if [ "$DOTS" -eq 0 ]; then
             SEMVER="${CLEAN_VER}.0.0"
           elif [ "$DOTS" -eq 1 ]; then
@@ -108,7 +99,6 @@ jobs:
           else
             SEMVER="$CLEAN_VER"
           fi
-
           echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to Docker Hub
@@ -117,14 +107,13 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Install Trivy
+      - name: Install Grype
         run: |
           set -euo pipefail
+          curl -sSfL "https://raw.githubusercontent.com/anchore/grype/dee8de483dfba5b4e0bc0aa8e4ab2ce52137e490/install.sh" \
+            | sh -s -- -b /usr/local/bin v0.122.1
 
-          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
-            | sh -s -- -b /usr/local/bin
-
-      - name: Run Trivy vulnerability scanner
+      - name: Run Grype vulnerability scanner
         id: scan
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -132,33 +121,39 @@ jobs:
           VERSION_TAG: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-
           IMAGE="${DOCKER_USERNAME}/${{ matrix.image }}:${VERSION_TAG}"
           FALLBACK_IMAGE="${DOCKER_USERNAME}/${{ matrix.image }}:latest"
-
           if ! docker pull "${IMAGE}" >/dev/null 2>&1; then
             echo "Tag ${IMAGE} not found, falling back to ${FALLBACK_IMAGE}..."
             IMAGE="${FALLBACK_IMAGE}"
             docker pull "${IMAGE}"
           fi
-
           DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}" 2>/dev/null || true)
           if [ -z "$DIGEST" ]; then
             DIGEST="$IMAGE"
           fi
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          # Authenticate Grype registry client against Docker Hub
+          mkdir -p "${HOME}/.docker"
+          AUTH_B64=$(printf '%s:%s' "${DOCKER_USERNAME}" "${DOCKER_PASSWORD}" | base64 -w 0)
+          cat > "${HOME}/.docker/config.json" <<EOF
+          {
+            "auths": {
+              "https://index.docker.io/v1/": {
+                "auth": "${AUTH_B64}"
+              }
+            }
+          }
+          EOF
+          grype "${IMAGE}" --platform linux/amd64 \
+            -o sarif --file grype-results.sarif \
+            --only-fixed
 
-          trivy image "${IMAGE}" \
-            --scanners vuln \
-            --ignore-unfixed \
-            --format sarif \
-            --output trivy-results.sarif
-
-      - name: Upload Trivy scan results to GitHub Security tab
+      - name: Upload Grype scan results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
-        if: always() && hashFiles('trivy-results.sarif') != ''
+        if: always() && hashFiles('grype-results.sarif') != ''
         with:
-          sarif_file: "trivy-results.sarif"
+          sarif_file: "grype-results.sarif"
 
       - name: Verify image signature with Cosign
         if: always()
