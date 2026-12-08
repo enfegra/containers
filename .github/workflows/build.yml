@@ -7,14 +7,12 @@ on:
     paths:
       - "enfegra/**"
       - ".github/workflows/build.yml"
-      - ".github/workflows/build.yaml"
   push:
     branches:
       - main
     paths:
       - "enfegra/**"
       - ".github/workflows/build.yml"
-      - ".github/workflows/build.yaml"
   workflow_dispatch:
 
 permissions:
