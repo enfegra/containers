@@ -80,10 +80,15 @@ jobs:
 
           # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(echo "$RAW_VER" | tr -d '${}')
-            ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
-              | head -n1 \
-              | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
+            VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
+            ARG_VAL=$(awk -F= -v name="$VAR_NAME" '
+              $1 ~ "^[[:space:]]*ARG[[:space:]]+" name "[[:space:]]*$" {
+                val = $2
+                gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", val)
+                print val
+                exit
+              }
+            ' "$DOCKERFILE")
             if [ -n "$ARG_VAL" ]; then
               RAW_VER="$ARG_VAL"
             fi
@@ -94,13 +99,13 @@ jobs:
             exit 1
           fi
 
-          CLEAN_VER=$(echo "$RAW_VER" \
+          CLEAN_VER=$(printf '%s' "$RAW_VER" \
             | sed -E 's/^[vV]//' \
             | tr '_' '.' \
             | tr -c 'a-zA-Z0-9._-' '-' \
             | sed -E 's/^-+|-+$//g')
 
-          DOTS=$(echo "$CLEAN_VER" | tr -cd '.' | wc -c)
+          DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
           if [ "$DOTS" -eq 0 ]; then
             SEMVER="${CLEAN_VER}.0.0"
           elif [ "$DOTS" -eq 1 ]; then
