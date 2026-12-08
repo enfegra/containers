@@ -160,6 +160,9 @@ jobs:
 
           echo "Detected version for ${IMAGE}: raw=${RAW_VER}, semver=${SEMVER}, minor=${MINOR}, major=${MAJOR}"
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -191,13 +194,51 @@ jobs:
         with:
           context: enfegra/${{ matrix.image }}
           file: enfegra/${{ matrix.image }}/Dockerfile
-          platforms: ${{ github.event_name != 'pull_request' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || (matrix.image == 'rabbitmq' && 'linux/amd64' || 'linux/amd64,linux/arm64') }}
           load: ${{ github.event_name == 'pull_request' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Verify multi-arch manifest on Docker Hub
+        if: github.event_name != 'pull_request' && matrix.image != 'rabbitmq'
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          REPO_PATH: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
+        run: |
+          set -euo pipefail
+
+          TOKEN=$(curl -sf "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${REPO_PATH}:pull" \
+            | jq -r '.token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Failed to obtain Docker Hub registry token for ${REPO_PATH}."
+            exit 1
+          fi
+
+          MANIFEST=$(curl -sf "https://registry-1.docker.io/v2/${REPO_PATH}/manifests/${IMAGE_DIGEST}" \
+            -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json" \
+            -H "Authorization: Bearer ${TOKEN}")
+
+          MEDIA_TYPE=$(printf '%s' "$MANIFEST" | jq -r '.mediaType // empty')
+          case "$MEDIA_TYPE" in
+            application/vnd.oci.image.index.v1+json|application/vnd.docker.distribution.manifest.list.v2+json) ;;
+            *)
+              echo "::error::${REPO_PATH}@${IMAGE_DIGEST} is not a multi-arch manifest index (mediaType=${MEDIA_TYPE})."
+              exit 1
+              ;;
+          esac
+
+          PLATFORMS=$(printf '%s' "$MANIFEST" | jq -r '[.manifests[].platform | select(.architecture != "unknown") | "\(.os)/\(.architecture)"] | sort | unique | join(",")')
+          echo "Published platforms for ${REPO_PATH}: ${PLATFORMS}"
+
+          for required in linux/amd64 linux/arm64; do
+            printf '%s\n' "$PLATFORMS" | tr ',' '\n' | grep -qx "$required" \
+              || { echo "::error::${REPO_PATH}@${IMAGE_DIGEST} missing required platform ${required} (got: ${PLATFORMS})"; exit 1; }
+          done
 
       - name: Sign pushed image digest with Cosign
         if: github.event_name != 'pull_request'
