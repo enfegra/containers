@@ -115,20 +115,29 @@ jobs:
             exit 1
           fi
 
-          CLEAN_VER=$(printf '%s' "$RAW_VER" | sed -E 's/^[vV]//' | tr '_' '.' | tr -c 'a-zA-Z0-9._-' '-' | sed -E 's/^-+|-+$//g')
+          SEMVER=$(awk -v raw="$RAW_VER" '
+            BEGIN {
+              s = raw
+              sub(/^[vV]/, "", s)
+              gsub(/_/, ".", s)
+              gsub(/[^a-zA-Z0-9._-]/, "-", s)
+              gsub(/^-+|-+$/, "", s)
+              if (s == "") {
+                exit 1
+              }
+              n = split(s, parts, ".")
+              if (n == 1) {
+                s = s ".0.0"
+              } else if (n == 2) {
+                s = s ".0"
+              }
+              print s
+            }
+          ' || true)
 
-          if [ -z "$CLEAN_VER" ]; then
+          if [ -z "$SEMVER" ]; then
             echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
             exit 1
-          fi
-
-          DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
-          if [ "$DOTS" -eq 0 ]; then
-            SEMVER="${CLEAN_VER}.0.0"
-          elif [ "$DOTS" -eq 1 ]; then
-            SEMVER="${CLEAN_VER}.0"
-          else
-            SEMVER="$CLEAN_VER"
           fi
 
           echo "version=${SEMVER}" >> "$GITHUB_OUTPUT"
