@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   detect-changed-apps:
@@ -67,6 +68,7 @@ jobs:
             echo "matrix={\"image\":${IMAGES}}" >> "$GITHUB_OUTPUT"
             echo "has_changes=true" >> "$GITHUB_OUTPUT"
           fi
+
   build-and-release:
     needs: detect-changed-apps
     if: needs.detect-changed-apps.outputs.has_changes == 'true'
@@ -142,6 +144,7 @@ jobs:
             echo "major=${MAJOR}"
           } >> "$GITHUB_OUTPUT"
           echo "Detected version for ${IMAGE}: raw=${RAW_VER}, semver=${SEMVER}, minor=${MINOR}, major=${MAJOR}"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -166,7 +169,9 @@ jobs:
             type=raw,value=${{ steps.version.outputs.major }}
             type=raw,value=latest
             type=sha,prefix=,format=short
+
       - name: Build and test (PR) or Build and push (main / manual)
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: enfegra/${{ matrix.image }}
@@ -177,6 +182,45 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+
+      - name: Sign pushed image digest with Cosign
+        if: github.event_name != 'pull_request'
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+          COSIGN_YES: "true"
+          REPO_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$IMAGE_DIGEST" ]; then
+            echo "::error::Build output digest is empty; cannot sign pushed image."
+            exit 1
+          fi
+
+          if ! command -v cosign >/dev/null 2>&1; then
+            COSIGN_VERSION=$(curl -sSfL https://api.github.com/repos/sigstore/cosign/releases/latest \
+              | jq -r '.tag_name // empty')
+            if [ -z "$COSIGN_VERSION" ]; then
+              echo "::error::Failed to resolve latest cosign version."
+              exit 1
+            fi
+            ARCH=$(uname -m)
+            case "$ARCH" in
+              x86_64) COSIGN_ARCH="amd64" ;;
+              aarch64|arm64) COSIGN_ARCH="arm64" ;;
+              *)
+                echo "::error::Unsupported architecture for cosign: ${ARCH}"
+                exit 1
+                ;;
+            esac
+            curl -sSfL "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-${COSIGN_ARCH}" \
+              -o /usr/local/bin/cosign
+            chmod +x /usr/local/bin/cosign
+          fi
+
+          cosign sign --yes "${REPO_IMAGE}@${IMAGE_DIGEST}"
+          echo "Signed pushed image: ${REPO_IMAGE}@${IMAGE_DIGEST}"
 
       - name: Check README presence for Docker Hub description
         id: readme
@@ -190,6 +234,7 @@ jobs:
             echo "::notice::${README_PATH} not found; skipping Docker Hub description update."
             echo "has_readme=false" >> "$GITHUB_OUTPUT"
           fi
+
       - name: Update Docker Hub description from README
         if: github.event_name != 'pull_request' && steps.readme.outputs.has_readme == 'true'
         env:
@@ -212,6 +257,7 @@ jobs:
             -H "Content-Type: application/json" \
             -d "$PAYLOAD" >/dev/null
           echo "Updated Docker Hub description for ${DOCKER_USERNAME}/${{ matrix.image }} from ${README_PATH}"
+
       - name: Smoke test container on PR
         if: github.event_name == 'pull_request'
         run: |
