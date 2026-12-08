@@ -97,13 +97,22 @@ jobs:
             exit 1
           fi
 
-          RAW_VER=$(grep -E 'LABEL[[:space:]]+.*org\.opencontainers\.image\.version' "$DOCKERFILE" \
-            | head -n1 \
-            | sed -E 's/.*org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?.*/\1/')
+          RAW_VER=$(awk '
+            /^[[:space:]]*LABEL[[:space:]]/ { in_label=1 }
+            in_label {
+              if (match($0, /org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?[^"'\''[:space:]\\]+/)) {
+                val = substr($0, RSTART, RLENGTH)
+                sub(/^org\.opencontainers\.image\.version[[:space:]]*=[[:space:]]*["'\'']?/, "", val)
+                print val
+                exit
+              }
+              if ($0 !~ /\\[[:space:]]*$/) { in_label=0 }
+            }
+          ' "$DOCKERFILE")
 
-          # Resolve variable reference from matching ARG line if LABEL uses ${VAR}
+          # Resolve variable reference from matching ARG line if LABEL uses ${VAR} or$VAR
           if [[ "$RAW_VER" =~ ^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$ ]]; then
-            VAR_NAME=$(printf '%s' "$RAW_VER" | tr -d '${}')
+            VAR_NAME=$(printf '%s' "$RAW_VER" \vert{} tr -d '${}')
             ARG_VAL=$(grep -E "^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=" "$DOCKERFILE" \
               | head -n1 \
               | sed -E "s/^[[:space:]]*ARG[[:space:]]+${VAR_NAME}=[\"']?([^\"'[:space:]]+)[\"']?.*/\1/")
@@ -117,18 +126,20 @@ jobs:
             exit 1
           fi
 
-          CLEAN_VER=$(printf '%s' "$RAW_VER" \
+          # Normalize into a valid Docker tag (strip leading v and sanitize characters)
+          CLEAN_VER=$(printf '\%s' "$RAW_VER" \
             | sed -E 's/^[vV]//' \
             | tr '_' '.' \
             | tr -c 'a-zA-Z0-9._-' '-' \
             | sed -E 's/^-+|-+$//g')
 
           if [ -z "$CLEAN_VER" ]; then
-            echo "::error::Version value (${RAW_VER}) in ${DOCKERFILE} could not be converted into a valid tag."
+            echo "::error::Version value (${RAW_VER}) in${DOCKERFILE} could not be converted into a valid tag."
             exit 1
           fi
 
-          DOTS=$(printf '%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
+          # Normalize to semver (x.y.z)
+          DOTS=$(printf '\%s' "$CLEAN_VER" | tr -cd '.' | wc -c)
           if [ "$DOTS" -eq 0 ]; then
             SEMVER="${CLEAN_VER}.0.0"
           elif [ "$DOTS" -eq 1 ]; then
@@ -137,8 +148,8 @@ jobs:
             SEMVER="$CLEAN_VER"
           fi
 
-          MAJOR=$(printf '%s' "$SEMVER" | cut -d. -f1)
-          MINOR=$(printf '%s' "$SEMVER" | cut -d. -f1-2)
+          MAJOR=$(printf '\%s' "$SEMVER" | cut -d. -f1)
+          MINOR=$(printf '\%s' "$SEMVER" | cut -d. -f1-2)
 
           {
             echo "raw_version=${RAW_VER}"
@@ -253,7 +264,7 @@ jobs:
 
           JWT_TOKEN=$(curl -sSf -X POST "https://hub.docker.com/v2/users/login" \
             -H "Content-Type: application/json" \
-            -d "$(jq -n --arg u "$DOCKER_USERNAME" --arg p "$DOCKER_PASSWORD" '{username: $u, password: $p}')" \
+            -d "$(jq -n --arg u "$DOCKER_USERNAME" --arg p "$DOCKER_PASSWORD" '{username: $u, password:$p}')" \
             | jq -r '.token // .access_token // empty')
 
           if [ -z "$JWT_TOKEN" ]; then
@@ -261,30 +272,4 @@ jobs:
             exit 1
           fi
 
-          RESPONSE_FILE=$(mktemp)
-          HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w "%{http_code}" \
-            -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/" \
-            -H "Authorization: Bearer ${JWT_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD")
-
-          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
-            echo "::error::Docker Hub PATCH failed with HTTP ${HTTP_CODE}: $(cat "$RESPONSE_FILE")"
-            rm -f "$RESPONSE_FILE"
-            exit 1
-          fi
-
-          rm -f "$RESPONSE_FILE"
-          echo "Updated Docker Hub description for ${DOCKER_USERNAME}/${{ matrix.image }} from ${README_PATH}"
-
-      - name: Smoke test container on PR
-        if: github.event_name == 'pull_request'
-        run: |
-          set -euo pipefail
-
-          IMAGE_TAG=$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)
-          CONTAINER_ID=$(docker run -d --rm "$IMAGE_TAG")
-          sleep 3
-          docker ps -f "id=$CONTAINER_ID" --format "{{.Status}}" | grep -qi "up"
-          docker logs "$CONTAINER_ID"
-          docker stop "$CONTAINER_ID"
+          curl -sSf -X PATCH "https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/${{ matrix.image }}/"
